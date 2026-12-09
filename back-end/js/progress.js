@@ -12,6 +12,7 @@ let loadRequestId = 0;
 let masterRoster = [];
 let currentStatusFilter = 'all'; // 'all', 'present', 'absent', 'no-timeout'
 let rankedAbsentees = [];
+let lastAbsenteeReportData = null; // Holds data for Excel report download
 
 const PAGE_SIZE = 50;
 const EXPORT_PAGE_SIZE = 100;
@@ -67,12 +68,13 @@ async function loadMasterRoster() {
     if (res.ok) {
       const data = await res.json();
       if (Array.isArray(data)) {
-        masterRoster = data.map(function (t) {
+        masterRoster = data.map(function (t, index) {
           const id = String(t.id || '').trim();
           const prefix = id.charAt(0);
           const qual = QUALIFICATIONS[prefix] || 'Cookery';
           return {
             id: id,
+            rosterKey: String(index) + ':' + id,
             qrCode: getQrCode(id),
             name: String(t.name || '').trim(),
             qualification: qual,
@@ -87,16 +89,15 @@ async function loadMasterRoster() {
   return masterRoster;
 }
 
-async function fetchAttendanceExportRecords(date, qualification) {
+async function fetchAttendanceExportRecords(date, qualification, search) {
   const params = new URLSearchParams({
     action: 'records',
     page: '1',
-    pageSize: String(EXPORT_PAGE_SIZE),
-    date: date
+    pageSize: String(EXPORT_PAGE_SIZE)
   });
-  if (qualification) {
-    params.set('filterQualification', qualification);
-  }
+  if (date) params.set('date', date);
+  if (qualification) params.set('filterQualification', qualification);
+  if (search) params.set('search', search);
 
   const firstResponse = await fetch(CONFIG.API_URL + '?' + params.toString());
   if (!firstResponse.ok) throw new Error('Attendance API returned HTTP ' + firstResponse.status + '.');
@@ -128,6 +129,32 @@ async function fetchAttendanceExportRecords(date, qualification) {
     throw new Error('Attendance API returned invalid attendance records.');
   }
   return firstData.records.concat(...additionalRecords);
+}
+
+async function loadAbsenteeAttendanceSummary(summaryData, roster) {
+  if (!Object.keys(summaryData.dateCounts || {}).length) {
+    summaryData.traineeAttendanceCounts = {};
+    return;
+  }
+  const records = await fetchAttendanceExportRecords('', '', '');
+  const derived = AttendanceSummary.buildRosterAttendanceSummary(
+    roster,
+    records,
+    AttendanceExport.buildAttendanceRows
+  );
+  if (Number(summaryData.totalRecords) > 0 && Object.keys(derived.counts).length === 0) {
+    throw new Error('Attendance records did not include trainee IDs and dates.');
+  }
+  summaryData.traineeAttendanceCounts = derived.counts;
+  summaryData.traineeResolvedIds = derived.resolvedIds;
+  summaryData.traineeSessionDatesByQualification = derived.sessionDatesByQualification;
+  summaryData.traineeStudentCountsByQualificationDate = derived.studentCountsByQualificationDate;
+  Object.keys(absenteeDateAttendedCache).forEach(function (date) {
+    delete absenteeDateAttendedCache[date];
+  });
+  Object.keys(derived.attendedByDate).forEach(function (date) {
+    absenteeDateAttendedCache[date] = derived.attendedByDate[date];
+  });
 }
 
 async function downloadAttendanceCheck() {
@@ -244,6 +271,13 @@ async function loadAllData(page = currentPage) {
     }
 
     summary = data.summary;
+    try {
+      await loadAbsenteeAttendanceSummary(summary, masterRoster);
+    } catch (error) {
+      summary.traineeAttendanceCounts = null;
+      console.error('Could not load attendance counts for absentee analytics:', error);
+    }
+    if (requestId !== loadRequestId) return;
     currentPage = data.pagination.page;
     totalPages = Math.max(data.pagination.totalPages, 1);
 
@@ -263,90 +297,105 @@ async function loadAllData(page = currentPage) {
 
 // ─── Absent Filter Controller ───
 async function handleAbsentFilter(page, date, qualification, search, requestId) {
-  // If no date is chosen, pick the most recent date from summary or today
-  if (!date) {
-    if (summary && summary.dateCounts && Object.keys(summary.dateCounts).length > 0) {
-      const dates = Object.keys(summary.dateCounts).sort();
-      date = dates[dates.length - 1];
-    } else {
-      date = getTodayIso();
-    }
-    $('filter-date').value = date;
-    updateAttendanceExportButton();
-  }
-
-  // 1. Fetch attendance records for this date
-  const records = await fetchAttendanceExportRecords(date, qualification);
-  if (requestId !== loadRequestId) return;
-
-  // 2. Filter master roster by qualification or search
   const targetQual = qualification || (!CONFIG.IS_ADMIN ? QUALIFICATIONS[CONFIG.QUALIFICATION] : '');
+  const allRecordedDates = summary && summary.dateCounts ? Object.keys(summary.dateCounts).sort() : [];
 
-  // Do not dump all 400 names across all qualifications if neither a qualification nor a search term is specified
-  if (!targetQual && !search) {
-    currentRecords = [];
-    currentPage = 1;
-    totalPages = 1;
-    $('records-body').replaceChildren();
-    $('table-message').textContent = 'Please pick a qualification or search by student name/ID to view absent students.';
-    $('table-message').hidden = false;
-    renderSummaryCards(summary || { totalTrainees: masterRoster.length, todayAttendance: 0, totalRecords: 0 });
-    if (summary) {
-      renderDailyHistoryAndChart(summary.dateCounts || {});
-      renderQualificationProgress(summary.qualificationCounts || {});
-      updateAbsenteeAnalytics(summary, masterRoster);
-      updateFilterPills(summary, 0);
-    }
-    renderFilteredTable({ page: 1, pageSize: PAGE_SIZE, total: 0, totalPages: 1 });
-    return;
-  }
-
-  const rosterForQual = masterRoster.filter(function (t) {
-    return !targetQual || t.qualification === targetQual;
-  });
-
-  // 3. Match who attended vs who is absent
   let absentList = [];
-  try {
-    if (targetQual && AttendanceExport && typeof AttendanceExport.buildAttendanceRows === 'function') {
-      const rows = AttendanceExport.buildAttendanceRows(masterRoster, records, targetQual);
-      absentList = rows.filter(function (r) { return r.status === 'Absent'; }).map(function (r) {
-        return {
-          id: r.id,
-          name: r.name,
-          qualification: targetQual,
-          date: date,
-          timeIn: '—',
-          timeOut: '—',
-          status: 'absent'
-        };
-      });
-    } else {
-      const attendedIds = new Set(records.map(function (r) { return String(r.id || '').trim(); }));
-      absentList = rosterForQual.filter(function (t) {
-        return !attendedIds.has(t.id);
-      }).map(function (t) {
-        return {
-          id: t.id,
-          name: t.name,
-          qualification: t.qualification,
-          date: date,
-          timeIn: '—',
-          timeOut: '—',
-          status: 'absent'
-        };
-      });
-    }
-  } catch (_) {
+  let effectiveDate = date;
+
+  if (effectiveDate) {
+    // 1. Fetch attendance records for this date
+    const records = await fetchAttendanceExportRecords(effectiveDate, targetQual, search);
+    if (requestId !== loadRequestId) return;
+
+    // 2. Filter master roster by qualification and search
+    const rosterForFilter = masterRoster.filter(function (t) {
+      if (targetQual && t.qualification !== targetQual) return false;
+      if (search) {
+        const term = search.toLowerCase();
+        const matchId = t.id.toLowerCase().includes(term);
+        const matchQr = t.qrCode.toLowerCase().includes(term);
+        const matchName = t.name.toLowerCase().includes(term);
+        if (!matchId && !matchQr && !matchName) return false;
+      }
+      return true;
+    });
+
+    // 3. Match who attended vs who is absent
     const attendedIds = new Set(records.map(function (r) { return String(r.id || '').trim(); }));
-    absentList = rosterForQual.filter(function (t) {
+    absentList = rosterForFilter.filter(function (t) {
       return !attendedIds.has(t.id);
     }).map(function (t) {
       return {
         id: t.id,
         name: t.name,
         qualification: t.qualification,
-        date: date,
+        date: effectiveDate,
+        timeIn: '—',
+        timeOut: '—',
+        status: 'absent'
+      };
+    });
+  } else if (search) {
+    // Search with no specific date: show the session dates that matching student(s) missed
+    const matchingStudents = masterRoster.filter(function (t) {
+      if (targetQual && t.qualification !== targetQual) return false;
+      const term = search.toLowerCase();
+      return t.id.toLowerCase().includes(term) ||
+             t.qrCode.toLowerCase().includes(term) ||
+             t.name.toLowerCase().includes(term);
+    });
+
+    if (matchingStudents.length > 0) {
+      const records = await fetchAttendanceExportRecords('', targetQual, search);
+      if (requestId !== loadRequestId) return;
+
+      const attendedDatesByStudent = {};
+      records.forEach(function (r) {
+        const id = String(r.id || '').trim();
+        if (!attendedDatesByStudent[id]) attendedDatesByStudent[id] = new Set();
+        if (r.date) attendedDatesByStudent[id].add(r.date);
+      });
+
+      matchingStudents.forEach(function (student) {
+        const attendedDates = attendedDatesByStudent[student.id] || new Set();
+        allRecordedDates.slice().reverse().forEach(function (sessionDate) {
+          if (!attendedDates.has(sessionDate)) {
+            absentList.push({
+              id: student.id,
+              name: student.name,
+              qualification: student.qualification,
+              date: sessionDate,
+              timeIn: '—',
+              timeOut: '—',
+              status: 'absent'
+            });
+          }
+        });
+      });
+    }
+  } else {
+    // No date and no search: default to latest recorded session date or today
+    effectiveDate = allRecordedDates.length > 0 ? allRecordedDates[allRecordedDates.length - 1] : getTodayIso();
+    $('filter-date').value = effectiveDate;
+    updateAttendanceExportButton();
+
+    const records = await fetchAttendanceExportRecords(effectiveDate, targetQual, '');
+    if (requestId !== loadRequestId) return;
+
+    const rosterForFilter = masterRoster.filter(function (t) {
+      return !targetQual || t.qualification === targetQual;
+    });
+
+    const attendedIds = new Set(records.map(function (r) { return String(r.id || '').trim(); }));
+    absentList = rosterForFilter.filter(function (t) {
+      return !attendedIds.has(t.id);
+    }).map(function (t) {
+      return {
+        id: t.id,
+        name: t.name,
+        qualification: t.qualification,
+        date: effectiveDate,
         timeIn: '—',
         timeOut: '—',
         status: 'absent'
@@ -354,18 +403,7 @@ async function handleAbsentFilter(page, date, qualification, search, requestId) 
     });
   }
 
-  // 4. Apply search filter
-  if (search) {
-    const term = search.toLowerCase();
-    absentList = absentList.filter(function (r) {
-      const qr = getQrCode(r.id).toLowerCase();
-      const id = String(r.id || '').toLowerCase();
-      const name = String(r.name || '').toLowerCase();
-      return id.includes(term) || qr.includes(term) || name.includes(term);
-    });
-  }
-
-  // 5. Paginate absent records
+  // 4. Paginate absent records
   const total = absentList.length;
   const computedTotalPages = Math.max(Math.ceil(total / PAGE_SIZE), 1);
   const safePage = Math.min(Math.max(page, 1), computedTotalPages);
@@ -390,7 +428,6 @@ async function handleAbsentFilter(page, date, qualification, search, requestId) 
   }
   renderFilteredTable(pagination);
 }
-
 // ─── Summary Stat Cards ───
 function renderSummaryCards(data) {
   if (!data) return;
@@ -525,33 +562,164 @@ function renderQualificationProgress(qualCounts) {
 }
 
 // ─── Feature: Student with Most Absentees Analytics ───
-function updateAbsenteeAnalytics(summaryData, roster) {
-  if (!summaryData) return;
-  const dates = Object.keys(summaryData.dateCounts || {}).sort();
-  const totalSessions = dates.length;
-  const selectedQual = $('filter-qual').value;
-  const assignedQual = !CONFIG.IS_ADMIN ? QUALIFICATIONS[CONFIG.QUALIFICATION] : '';
-  const targetQual = selectedQual || assignedQual;
+const absenteeDateAttendedCache = {};
+const absenteeDateAttendanceErrors = new Set();
 
-  const applicableRoster = roster.filter(function (t) {
-    return !targetQual || t.qualification === targetQual;
+function populateAbsenteeDateDropdown(dates, dateCounts) {
+  const dateSelect = $('absentee-filter-date');
+  if (!dateSelect) return;
+  const currentVal = dateSelect.value || 'all';
+
+  const newValues = ['all'].concat(dates);
+
+  dateSelect.replaceChildren();
+  const allOpt = document.createElement('option');
+  allOpt.value = 'all';
+  allOpt.textContent = 'All Time (' + dates.length + ' Recorded Sessions)';
+  dateSelect.appendChild(allOpt);
+
+  dates.slice().reverse().forEach(function (d) {
+    const opt = document.createElement('option');
+    opt.value = d;
+    const count = dateCounts[d] || 0;
+    opt.textContent = formatDateDisplay(d) + ' (' + count + ' students)';
+    dateSelect.appendChild(opt);
   });
 
+  dateSelect.value = newValues.includes(currentVal) ? currentVal : 'all';
+}
+
+async function loadDateForAbsenteeAnalytics(dateRange) {
+  if (absenteeDateAttendedCache[dateRange]) {
+    updateAbsenteeAnalytics(summary, masterRoster);
+    return;
+  }
+  const titleEl = $('most-absent-title');
+  if (titleEl) titleEl.textContent = 'Loading records for ' + formatDateDisplay(dateRange) + '...';
+  try {
+    const records = await fetchAttendanceExportRecords(dateRange, '', '');
+    const attendance = AttendanceSummary.buildRosterAttendanceSummary(
+      masterRoster,
+      records,
+      AttendanceExport.buildAttendanceRows
+    );
+    absenteeDateAttendedCache[dateRange] = attendance.attendedByDate[dateRange] || new Set();
+    absenteeDateAttendanceErrors.delete(dateRange);
+  } catch (err) {
+    console.error('Could not load date records for absentee analytics:', err);
+    absenteeDateAttendanceErrors.add(dateRange);
+  }
+  updateAbsenteeAnalytics(summary, masterRoster);
+}
+
+function updateAbsenteeAnalytics(summaryData, roster) {
+  if (!summaryData) return;
+  const allDates = Object.keys(summaryData.dateCounts || {}).sort();
+  const counts = summaryData.traineeAttendanceCounts;
+  if (allDates.length > 0 && (!counts || Object.keys(counts).length === 0)) {
+    const titleEl = $('most-absent-title');
+    const contentEl = $('most-absentees-content');
+    if (titleEl) titleEl.textContent = 'Attendance Data Unavailable';
+    if (contentEl) {
+      contentEl.textContent = 'Absence totals are hidden because attendance records could not be verified. Refresh and try again.';
+    }
+    lastAbsenteeReportData = null;
+    return;
+  }
+
+  const qualSelect = $('absentee-filter-qual');
+  const targetQual = qualSelect ? qualSelect.value : '';
+  const assignedQual = !CONFIG.IS_ADMIN ? QUALIFICATIONS[CONFIG.QUALIFICATION] : '';
+  const finalQual = targetQual || assignedQual;
+  const sessionDates = finalQual && summaryData.traineeSessionDatesByQualification
+    ? summaryData.traineeSessionDatesByQualification[finalQual] || []
+    : allDates;
+  const dateCounts = finalQual && summaryData.traineeStudentCountsByQualificationDate
+    ? summaryData.traineeStudentCountsByQualificationDate[finalQual] || {}
+    : summaryData.dateCounts || {};
+  populateAbsenteeDateDropdown(sessionDates, dateCounts);
+
+  if (qualSelect && !CONFIG.IS_ADMIN) {
+    qualSelect.value = assignedQual;
+    qualSelect.disabled = true;
+  }
+
+  const dateSelect = $('absentee-filter-date');
+  const dateRange = dateSelect ? dateSelect.value : 'all';
+  if (dateRange !== 'all' && absenteeDateAttendanceErrors.has(dateRange)) {
+    const titleEl = $('most-absent-title');
+    const contentEl = $('most-absentees-content');
+    if (titleEl) titleEl.textContent = 'Attendance Data Unavailable';
+    if (contentEl) {
+      contentEl.textContent = 'Absence totals are hidden because attendance records could not be verified. Refresh and try again.';
+    }
+    lastAbsenteeReportData = null;
+    return;
+  }
+
+  const searchInput = $('absentee-search-student');
+  const searchTerm = searchInput ? searchInput.value.trim().toLowerCase() : '';
+
+  // Fix 1: Number input + Show All support
+  const limitInput = $('absentee-limit-input');
+  const limitVal = limitInput ? limitInput.value.trim() : '';
+  const limitNum = limitVal ? parseInt(limitVal, 10) : null;
+
+  // Filter roster by qualification and search
+  const applicableRoster = roster.filter(function (t) {
+    if (finalQual && t.qualification !== finalQual) return false;
+    if (searchTerm) {
+      const resolvedId = summaryData.traineeResolvedIds && summaryData.traineeResolvedIds[t.rosterKey];
+      const matchId = t.id.toLowerCase().includes(searchTerm) ||
+        (resolvedId && resolvedId.toLowerCase().includes(searchTerm));
+      const matchQr = t.qrCode.toLowerCase().includes(searchTerm) ||
+        (resolvedId && getQrCode(resolvedId).toLowerCase().includes(searchTerm));
+      const matchName = t.name.toLowerCase().includes(searchTerm);
+      if (!matchId && !matchQr && !matchName) return false;
+    }
+    return true;
+  });
+
+  const isSpecificDate = dateRange !== 'all';
+  const totalSessions = isSpecificDate ? 1 : sessionDates.length;
+  const attendedSet = isSpecificDate ? (absenteeDateAttendedCache[dateRange] || new Set()) : null;
+
   const stats = applicableRoster.map(function (t) {
-    const daysPresent = (summaryData.traineeAttendanceCounts && summaryData.traineeAttendanceCounts[t.id])
-      ? summaryData.traineeAttendanceCounts[t.id]
-      : 0;
-    const daysAbsent = Math.max(0, totalSessions - daysPresent);
-    const rate = totalSessions > 0 ? Math.round((daysPresent / totalSessions) * 100) : 100;
+    let daysPresent = 0;
+    let daysAbsent = 0;
+    let rate = 100;
+    let detailStr = '';
+
+    if (isSpecificDate) {
+      const wasPresent = attendedSet ? attendedSet.has(t.rosterKey) : false;
+      daysPresent = wasPresent ? 1 : 0;
+      daysAbsent = wasPresent ? 0 : 1;
+      rate = wasPresent ? 100 : 0;
+      detailStr = wasPresent ? 'Attended (1/1 session)' : 'Absent (0/1 session)';
+    } else {
+      daysPresent = (summaryData.traineeAttendanceCounts && summaryData.traineeAttendanceCounts[t.rosterKey])
+        ? summaryData.traineeAttendanceCounts[t.rosterKey]
+        : 0;
+      daysAbsent = Math.max(0, totalSessions - daysPresent);
+      rate = totalSessions > 0 ? Math.round((daysPresent / totalSessions) * 100) : 100;
+      detailStr = daysAbsent + ' days (' + daysPresent + '/' + totalSessions + ' sessions)';
+    }
+
     return {
-      id: t.id,
-      qrCode: t.qrCode,
+      id: summaryData.traineeResolvedIds && summaryData.traineeResolvedIds[t.rosterKey]
+        ? summaryData.traineeResolvedIds[t.rosterKey]
+        : t.id,
+      qrCode: getQrCode(summaryData.traineeResolvedIds && summaryData.traineeResolvedIds[t.rosterKey]
+        ? summaryData.traineeResolvedIds[t.rosterKey]
+        : t.id),
+      rosterKey: t.rosterKey,
       name: t.name,
       qualification: t.qualification,
       daysPresent: daysPresent,
       daysAbsent: daysAbsent,
       totalSessions: totalSessions,
-      rate: rate
+      rate: rate,
+      detailStr: detailStr
     };
   });
 
@@ -559,19 +727,26 @@ function updateAbsenteeAnalytics(summaryData, roster) {
     return b.daysAbsent - a.daysAbsent || a.name.localeCompare(b.name);
   });
 
-  rankedAbsentees = stats;
-  const maxAbsent = stats.length > 0 ? stats[0].daysAbsent : 0;
-  const topStudents = stats.filter(function (s) { return s.daysAbsent === maxAbsent && maxAbsent > 0; });
+  // Fix 4: ONLY show students who have an absence record (daysAbsent > 0).
+  // Students who are NOT absent (0 days absent) will NEVER be shown on absentees!
+  const absenteesOnly = stats.filter(function (s) {
+    return s.daysAbsent > 0;
+  });
+
+  // Fix 1: Slice by user-entered count or show all
+  const displayedStudents = (limitNum && limitNum > 0)
+    ? absenteesOnly.slice(0, limitNum)
+    : absenteesOnly;
+
+  const maxAbsent = absenteesOnly.length > 0 ? absenteesOnly[0].daysAbsent : 0;
 
   // Update Summary Stat Card
   const statCountEl = $('stat-most-absent-count');
   const statNameEl = $('stat-most-absent-name');
   if (statCountEl) statCountEl.textContent = maxAbsent;
   if (statNameEl) {
-    if (topStudents.length === 1) {
-      statNameEl.textContent = topStudents[0].name;
-    } else if (topStudents.length > 1) {
-      statNameEl.textContent = topStudents[0].name + ' (+' + (topStudents.length - 1) + ' tied)';
+    if (absenteesOnly.length > 0 && maxAbsent > 0) {
+      statNameEl.textContent = absenteesOnly[0].name;
     } else {
       statNameEl.textContent = totalSessions === 0 ? 'No sessions' : '0 absences';
     }
@@ -580,91 +755,185 @@ function updateAbsenteeAnalytics(summaryData, roster) {
   // Update Highlight Banner
   const titleEl = $('most-absent-title');
   const contentEl = $('most-absentees-content');
-  const filterBtn = $('btn-filter-top-absent');
   const badgeEl = $('most-absent-badge');
 
   if (!titleEl || !contentEl) return;
 
+  // Fix 3: Badge ALWAYS says "Absentees" only (do not show how many students in the badge)
+  if (badgeEl) {
+    badgeEl.textContent = 'Absentees';
+    badgeEl.style.background = '';
+    badgeEl.style.color = '';
+    badgeEl.style.borderColor = '';
+  }
+
   if (totalSessions === 0) {
     titleEl.textContent = 'No Attendance Sessions Recorded Yet';
-    if (badgeEl) badgeEl.textContent = 'Standby';
     contentEl.innerHTML = '<p class="hint">Absentee tracking will activate automatically once attendance records are scanned.</p>';
-    if (filterBtn) filterBtn.disabled = true;
-  } else if (maxAbsent === 0) {
-    titleEl.textContent = '100% Perfect Attendance Across All Trainees';
-    if (badgeEl) {
-      badgeEl.textContent = 'Perfect';
-      badgeEl.style.background = '#dcfce7';
-      badgeEl.style.color = '#166534';
-      badgeEl.style.borderColor = '#86efac';
-    }
-    contentEl.innerHTML = '<p class="hint">Great news! All registered trainees have attended every recorded training session (' + totalSessions + ' session' + (totalSessions === 1 ? '' : 's') + ').</p>';
-    if (filterBtn) filterBtn.disabled = true;
-  } else if (topStudents.length === 1) {
-    const top = topStudents[0];
-    if (badgeEl) {
-      badgeEl.textContent = 'Most Absentees';
-      badgeEl.style.background = '';
-      badgeEl.style.color = '';
-      badgeEl.style.borderColor = '';
-    }
-    titleEl.textContent = top.name;
-    contentEl.innerHTML = `
-      <div class="absentee-hero-grid">
-        <div class="absentee-hero-item">
-          <span class="hero-label">Trainee ID</span>
-          <span class="hero-val id-badge">${top.id}</span>
-        </div>
-        <div class="absentee-hero-item">
-          <span class="hero-label">QR Code #</span>
-          <span class="hero-val"><span class="badge-qr">QR: ${top.qrCode}</span></span>
-        </div>
-        <div class="absentee-hero-item">
-          <span class="hero-label">Specialization</span>
-          <span class="hero-val"><span class="badge-qual">${top.qualification}</span></span>
-        </div>
-        <div class="absentee-hero-item">
-          <span class="hero-label">Total Absences</span>
-          <span class="hero-val highlight">${top.daysAbsent} days (${top.daysAbsent} of ${top.totalSessions} sessions)</span>
-        </div>
-        <div class="absentee-hero-item">
-          <span class="hero-label">Attendance Rate</span>
-          <span class="hero-val">${top.rate}%</span>
-        </div>
-      </div>
-    `;
-    if (filterBtn) {
-      filterBtn.disabled = false;
-      filterBtn.textContent = 'Filter this Student (' + top.id + ')';
-      filterBtn.onclick = function () { filterToStudent(top.id); };
-    }
+  } else if (absenteesOnly.length === 0) {
+    titleEl.textContent = 'No Students are Absent';
+    contentEl.innerHTML = '<p class="hint">Great news! None of the matching trainees have an absence record for the selected criteria (100% attendance).</p>';
   } else {
-    // Tie
-    if (badgeEl) {
-      badgeEl.textContent = 'Tied Absentees';
-      badgeEl.style.background = '';
-      badgeEl.style.color = '';
-      badgeEl.style.borderColor = '';
-    }
-    titleEl.textContent = 'Tied: ' + topStudents.length + ' Students with ' + maxAbsent + ' Absences Each';
-    let chipsHtml = '<p class="hint" style="margin-bottom:8px">Click any student below to immediately filter their attendance records:</p><div class="absentee-tie-list">';
-    topStudents.forEach(function (s) {
-      chipsHtml += '<button type="button" class="absentee-tie-chip" data-id="' + s.id + '">';
-      chipsHtml += '<span class="badge-qr">QR: ' + s.qrCode + '</span> ';
-      chipsHtml += '<span>' + s.name + ' (' + s.qualification + ')</span>';
-      chipsHtml += '</button>';
+    const filterDesc = finalQual ? ' in ' + finalQual : '';
+    const searchDesc = searchTerm ? ' matching "' + searchTerm + '"' : '';
+    const dateDesc = isSpecificDate ? ' on ' + formatDateDisplay(dateRange) : ' across ' + totalSessions + ' Sessions';
+    titleEl.textContent = 'Student Absentees' + filterDesc + dateDesc + searchDesc;
+
+    let tableHtml = '<div class="table-wrap top-absentees-wrap"><table class="top-absentees-table">';
+    tableHtml += '<thead><tr>';
+    tableHtml += '<th>Rank</th>';
+    tableHtml += '<th>Trainee ID</th>';
+    tableHtml += '<th>QR Code #</th>';
+    tableHtml += '<th>Name</th>';
+    tableHtml += '<th>Qualification</th>';
+    tableHtml += '<th>Days Absent</th>';
+    tableHtml += '<th>Attendance Rate</th>';
+    tableHtml += '<th>Action</th>';
+    tableHtml += '</tr></thead><tbody>';
+
+    displayedStudents.forEach(function (s, index) {
+      const rankNum = index + 1;
+      tableHtml += '<tr>';
+      tableHtml += '<td><span class="rank-badge rank-' + rankNum + '">#' + rankNum + '</span></td>';
+      tableHtml += '<td><span class="id-badge">' + s.id + '</span></td>';
+      tableHtml += '<td><span class="badge-qr">QR: ' + s.qrCode + '</span></td>';
+      tableHtml += '<td><strong>' + s.name + '</strong></td>';
+      tableHtml += '<td><span class="badge-qual">' + s.qualification + '</span></td>';
+      tableHtml += '<td><strong style="color:#b91c1c;">' + s.daysAbsent + ' days</strong> <span class="hint">(' + s.detailStr + ')</span></td>';
+      tableHtml += '<td>' + s.rate + '%</td>';
+      tableHtml += '<td><button class="btn ghost btn-sm btn-filter-student" type="button" data-id="' + s.id + '">Filter</button></td>';
+      tableHtml += '</tr>';
     });
-    chipsHtml += '</div>';
-    contentEl.innerHTML = chipsHtml;
-    contentEl.querySelectorAll('.absentee-tie-chip').forEach(function (btn) {
+
+    tableHtml += '</tbody></table></div>';
+    contentEl.innerHTML = tableHtml;
+
+    contentEl.querySelectorAll('.btn-filter-student').forEach(function (btn) {
       btn.addEventListener('click', function () {
         filterToStudent(btn.getAttribute('data-id'));
       });
     });
-    if (filterBtn) {
-      filterBtn.disabled = false;
-      filterBtn.textContent = 'Filter ' + topStudents[0].name.split(',')[0] + ' (' + topStudents[0].id + ')';
-      filterBtn.onclick = function () { filterToStudent(topStudents[0].id); };
+  }
+
+  // Store computed data for Excel download (always update, even when 0 absentees)
+  var totalAbsentDays = absenteesOnly.reduce(function (sum, s) { return sum + s.daysAbsent; }, 0);
+  var nowStr = new Date().toLocaleString('en-US', {
+    year: 'numeric', month: 'long', day: 'numeric',
+    hour: '2-digit', minute: '2-digit', hour12: true
+  });
+  var dateDisplayStr = isSpecificDate
+    ? formatDateDisplay(dateRange)
+    : 'All Time (' + totalSessions + ' Sessions)';
+
+  // Build per-qualification summary from absenteesOnly (uses full absentees not just displayed slice)
+  var qualSummaries = {};
+  applicableRoster.forEach(function (t) {
+    if (!qualSummaries[t.qualification]) {
+      qualSummaries[t.qualification] = { enrolled: 0, withAbsences: 0, perfectAttendance: 0, totalAbsentDays: 0 };
+    }
+    qualSummaries[t.qualification].enrolled++;
+  });
+  absenteesOnly.forEach(function (s) {
+    if (!qualSummaries[s.qualification]) return;
+    qualSummaries[s.qualification].withAbsences++;
+    qualSummaries[s.qualification].totalAbsentDays += s.daysAbsent;
+  });
+  applicableRoster.forEach(function (t) {
+    if (!qualSummaries[t.qualification]) return;
+    var found = absenteesOnly.some(function (s) { return s.rosterKey === t.rosterKey; });
+    if (!found) qualSummaries[t.qualification].perfectAttendance++;
+  });
+
+  var qualSummaryList = Object.keys(qualSummaries).sort().map(function (q) {
+    var qs = qualSummaries[q];
+    var totalPossible = qs.enrolled * totalSessions;
+    var totalAbsent = qs.totalAbsentDays;
+    var attendRate = totalPossible > 0
+      ? Math.round(Math.max(0, (1 - totalAbsent / totalPossible) * 100))
+      : 100;
+    return {
+      qualification: q,
+      enrolled: qs.enrolled,
+      withAbsences: qs.withAbsences,
+      perfectAttendance: qs.perfectAttendance,
+      totalAbsentDays: qs.totalAbsentDays,
+      attendanceRate: attendRate
+    };
+  });
+
+  // Add remarks to each absentee for the Excel
+  var absenteesWithRemarks = absenteesOnly.map(function (s) {
+    var remarks = '';
+    if (s.rate < 50 || s.daysAbsent >= 5) {
+      remarks = 'CRITICAL — Immediate intervention required';
+    } else if (s.rate < 75 || s.daysAbsent >= 3) {
+      remarks = 'AT RISK — Counseling recommended';
+    } else {
+      remarks = 'MONITOR — Below perfect attendance';
+    }
+    return Object.assign({}, s, { remarks: remarks });
+  });
+
+  lastAbsenteeReportData = {
+    qualification: finalQual || 'All Qualifications',
+    dateDisplay: dateDisplayStr,
+    searchTerm: searchTerm || '',
+    totalEnrolled: applicableRoster.length,
+    totalSessions: totalSessions,
+    totalAbsentees: absenteesOnly.length,
+    totalAbsentDays: totalAbsentDays,
+    generatedAt: nowStr,
+    absentees: absenteesWithRemarks,
+    qualificationSummaries: qualSummaryList
+  };
+}
+
+// ─── Download Absentee Report as Excel ───
+async function downloadAbsenteeReport() {
+  var btn = $('btn-download-absentee-report');
+  if (!lastAbsenteeReportData) {
+    alert('No absentee data loaded yet. Please wait for the data to load and try again.');
+    return;
+  }
+  if (typeof AttendanceExport === 'undefined' || !AttendanceExport.createAbsenteeReportWorkbook) {
+    alert('Excel export library is not ready. Please refresh the page.');
+    return;
+  }
+  if (typeof JSZip === 'undefined') {
+    alert('JSZip library is not ready. Please refresh the page.');
+    return;
+  }
+
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Generating...';
+  }
+
+  try {
+    var blob = await AttendanceExport.createAbsenteeReportWorkbook(lastAbsenteeReportData, JSZip);
+    var url = URL.createObjectURL(blob);
+    var link = document.createElement('a');
+
+    var qualSlug = (lastAbsenteeReportData.qualification || 'All')
+      .toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+    var today = new Date();
+    var dateSlug = today.getFullYear() + '-'
+      + String(today.getMonth() + 1).padStart(2, '0') + '-'
+      + String(today.getDate()).padStart(2, '0');
+
+    link.href = url;
+    link.download = 'Absentee_Report_' + qualSlug + '_' + dateSlug + '.xlsx';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(function () { URL.revokeObjectURL(url); }, 5000);
+  } catch (err) {
+    console.error('Error generating absentee report:', err);
+    alert('Failed to generate the report: ' + (err.message || err));
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.innerHTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg> Download Excel';
     }
   }
 }
@@ -692,7 +961,24 @@ function updateFilterPills(summaryData, absentCount) {
     if (absentCount !== undefined) {
       absentPillCount.textContent = absentCount;
     } else {
-      absentPillCount.textContent = '—';
+      const selectedDate = $('filter-date') ? $('filter-date').value : '';
+      const selectedQual = $('filter-qual') ? $('filter-qual').value : '';
+      const totalEnrolled = masterRoster.filter(function (t) {
+        return !selectedQual || t.qualification === selectedQual;
+      }).length || (summaryData ? summaryData.totalTrainees : 0);
+
+      let attendedCount = 0;
+      if (selectedDate && summaryData && summaryData.dateCounts && summaryData.dateCounts[selectedDate] !== undefined) {
+        attendedCount = summaryData.dateCounts[selectedDate];
+      } else if (summaryData && summaryData.todayAttendance !== undefined) {
+        attendedCount = summaryData.todayAttendance;
+      }
+
+      if (totalEnrolled > 0) {
+        absentPillCount.textContent = Math.max(0, totalEnrolled - attendedCount);
+      } else {
+        absentPillCount.textContent = '—';
+      }
     }
   }
 
@@ -837,6 +1123,80 @@ $('btn-clear').addEventListener('click', function () {
   $('search-student').value = '';
   loadAllData(1);
 });
+
+// ─── Absentee Tracker Filter Listeners ───
+// Fix 2: Refresh button
+const btnRefreshAbsentees = $('btn-refresh-absentees');
+if (btnRefreshAbsentees) {
+  btnRefreshAbsentees.addEventListener('click', function () {
+    loadAllData(currentPage);
+  });
+}
+
+const absenteeQualSelect = $('absentee-filter-qual');
+if (absenteeQualSelect) {
+  absenteeQualSelect.addEventListener('change', function () {
+    updateAbsenteeAnalytics(summary, masterRoster);
+  });
+}
+
+const absenteeDateSelect = $('absentee-filter-date');
+if (absenteeDateSelect) {
+  absenteeDateSelect.addEventListener('change', function () {
+    const val = this.value;
+    if (val !== 'all' && !absenteeDateAttendedCache[val]) {
+      loadDateForAbsenteeAnalytics(val);
+    } else {
+      updateAbsenteeAnalytics(summary, masterRoster);
+    }
+  });
+}
+
+let absenteeSearchTimer = null;
+const absenteeSearchInput = $('absentee-search-student');
+if (absenteeSearchInput) {
+  absenteeSearchInput.addEventListener('input', function () {
+    clearTimeout(absenteeSearchTimer);
+    absenteeSearchTimer = setTimeout(function () {
+      updateAbsenteeAnalytics(summary, masterRoster);
+    }, 200);
+  });
+}
+
+// Fix 1: Number input + Show All button
+const absenteeLimitInput = $('absentee-limit-input');
+if (absenteeLimitInput) {
+  absenteeLimitInput.addEventListener('input', function () {
+    updateAbsenteeAnalytics(summary, masterRoster);
+  });
+}
+
+const btnShowAllAbsentees = $('btn-show-all-absentees');
+if (btnShowAllAbsentees) {
+  btnShowAllAbsentees.addEventListener('click', function () {
+    if ($('absentee-limit-input')) $('absentee-limit-input').value = '';
+    updateAbsenteeAnalytics(summary, masterRoster);
+  });
+}
+
+const btnResetAbsentee = $('btn-reset-absentee-filter');
+if (btnResetAbsentee) {
+  btnResetAbsentee.addEventListener('click', function () {
+    if ($('absentee-filter-qual') && CONFIG.IS_ADMIN) $('absentee-filter-qual').value = '';
+    if ($('absentee-filter-date')) $('absentee-filter-date').value = 'all';
+    if ($('absentee-search-student')) $('absentee-search-student').value = '';
+    if ($('absentee-limit-input')) $('absentee-limit-input').value = '10';
+    updateAbsenteeAnalytics(summary, masterRoster);
+  });
+}
+
+// Download Excel Report button
+const btnDownloadReport = $('btn-download-absentee-report');
+if (btnDownloadReport) {
+  btnDownloadReport.addEventListener('click', function () {
+    downloadAbsenteeReport();
+  });
+}
 
 // Initial load
 loadAllData();

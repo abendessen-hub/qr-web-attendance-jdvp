@@ -123,7 +123,14 @@ Navigate to **Progress** from the main dashboard:
 
 1. **Summary Cards:** Displays live counts of Total Trainees Registered, Active Scans Today, Total Historical Logs, **No Time Out Today**, and **Most Absentees**.
 2. **Attendance Insights & Absence Analytics:**
-   - **Student with Most Absentees Card:** Highlights the student(s) with the highest total absences across recorded session dates, showing their ID, assigned QR code number, qualification, days absent, and attendance rate. Handles ties automatically with quick filter buttons.
+   - **Student Absenteeism & Most Absentees Tracker:** Displays trainees ranked by absences with their rank badge, Trainee ID, QR Code #, name, qualification, days absent (with session breakdown), and attendance rate percentage.
+   - **Integrated Filter Bar:** Right on the card, administrators can:
+     - Filter by **Qualification** (`Cookery`, `House Keeping`, `CSS`, `EIM`, `SMAW NC I`, `SMAW NC II`).
+     - Filter by **Time Range / Date**: Choose **All Time (All Recorded Sessions)** or select any specific session date.
+     - Search in real-time by **Student Name, Trainee ID, or QR Code #**.
+     - Choose how many students to display by entering any number, or click **Show All** to display all absentees. Only trainees with an absence record (`daysAbsent > 0`) are listed.
+     - Click **Refresh** to instantly re-sync and recalculate absentee statistics.
+   - Includes quick **Filter** buttons to inspect any student's individual records in the main attendance table.
 3. **Attendance Progress by Date:**
    - Displays a dynamic history table of each date and total students recorded.
    - Shows a visual horizontal bar chart comparing attendance across days.

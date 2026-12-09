@@ -113,28 +113,77 @@
       </section>
     </div>
 
-    <!-- Section: Most Absentees Feature & Top Absentee Student Highlight -->
-    <section class="panel progress-panel most-absentees-section" aria-label="Student with most absentees">
+    <!-- Section: Student Absenteeism & Most Absentees Tracker -->
+    <section class="panel progress-panel most-absentees-section" aria-label="Student absenteeism and most absentees tracker">
       <div class="progress-section-heading">
-        <span class="section-icon section-icon-warn" aria-hidden="true">★</span>
+        <span class="section-icon section-icon-warn" aria-hidden="true">&#9888;</span>
         <div>
-          <h2>Student with Most Absentees</h2>
-          <p class="hint">Identifies trainee(s) with the highest recorded absences across all completed sessions.</p>
+          <h2>Student Absenteeism &amp; Most Absentees Tracker</h2>
+          <p class="hint">Filter absentees by qualification, search students, select dates or all time, and choose how many students to display.</p>
         </div>
       </div>
 
       <div class="most-absentees-card" id="most-absentees-card">
         <div class="most-absentees-header">
           <div class="most-absentees-badge-title">
-            <span class="absentee-warning-badge" id="most-absent-badge">Top Absentee</span>
-            <h3 id="most-absent-title">Calculating…</h3>
+            <span class="absentee-warning-badge" id="most-absent-badge">Absentees</span>
+            <h3 id="most-absent-title">Calculating...</h3>
           </div>
           <div class="most-absentees-actions">
-            <button class="btn btn-sm" id="btn-filter-top-absent" type="button" disabled>Filter this Student</button>
+            <button class="btn btn-sm btn-excel" id="btn-download-absentee-report" type="button" title="Download detailed Excel audit report">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                <polyline points="7 10 12 15 17 10"></polyline>
+                <line x1="12" y1="15" x2="12" y2="3"></line>
+              </svg>
+              Download Excel
+            </button>
+            <button class="btn btn-sm" id="btn-refresh-absentees" type="button">Refresh</button>
           </div>
         </div>
+
+        <!-- Filter bar directly on the Absentees Card -->
+        <div class="absentee-filter-bar">
+          <div class="absentee-filter-field">
+            <label for="absentee-filter-qual">Qualification</label>
+            <select id="absentee-filter-qual">
+              <option value="">All Qualifications</option>
+              <option value="Cookery">Cookery</option>
+              <option value="House Keeping">House Keeping</option>
+              <option value="CSS">CSS</option>
+              <option value="EIM">EIM</option>
+              <option value="SMAW NC I">SMAW NC I</option>
+              <option value="SMAW NC II">SMAW NC II</option>
+            </select>
+          </div>
+
+          <div class="absentee-filter-field">
+            <label for="absentee-filter-date">Time Range / Date</label>
+            <select id="absentee-filter-date">
+              <option value="all">All Time (All Sessions)</option>
+            </select>
+          </div>
+
+          <div class="absentee-filter-field absentee-search-field">
+            <label for="absentee-search-student">Search Trainee</label>
+            <input id="absentee-search-student" type="search" placeholder="Search by name, ID, or QR code...">
+          </div>
+
+          <div class="absentee-filter-field absentee-limit-field">
+            <label for="absentee-limit-input">Show Students</label>
+            <div class="absentee-limit-group">
+              <input id="absentee-limit-input" type="number" min="1" placeholder="All" value="10">
+              <button class="btn ghost btn-sm" id="btn-show-all-absentees" type="button">Show All</button>
+            </div>
+          </div>
+
+          <div class="absentee-filter-actions">
+            <button class="btn ghost btn-sm" id="btn-reset-absentee-filter" type="button">Reset</button>
+          </div>
+        </div>
+
         <div class="most-absentees-content" id="most-absentees-content">
-          <p class="hint">Loading student absenteeism data…</p>
+          <p class="hint">Loading student absenteeism data...</p>
         </div>
       </div>
     </section>
@@ -254,6 +303,7 @@
 <script src="/back-end/js/config.js"></script>
 <script src="/back-end/lib/jszip.min.js"></script>
 <script src="/back-end/js/attendance-export.js"></script>
+<script src="/back-end/js/attendance-summary.js"></script>
 <script src="/back-end/js/progress.js"></script>
 </body>
 </html>
